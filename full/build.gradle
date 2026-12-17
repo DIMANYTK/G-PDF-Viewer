@@ -1,0 +1,29 @@
+plugins {
+    id 'com.android.application' version '8.13.1'
+}
+android {
+    namespace 'org.gpdf.viewer.probe'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'org.gpdf.viewer.full'
+        minSdk 28
+        targetSdk 34
+        versionCode 1
+        versionName '0.1-full'
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildTypes {
+        debug { minifyEnabled false }
+        release { minifyEnabled false }
+    }
+}
+dependencies {
+    implementation 'io.legere:pdfiumandroid:1.0.35'
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.2.21'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    implementation 'androidx.annotation:annotation-jvm:1.9.1'
+}

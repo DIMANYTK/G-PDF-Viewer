@@ -1,0 +1,74 @@
+name: Build Full test APK
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'full/**'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - '.github/workflows/build-full.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+          log-accepted-android-sdk-licenses: 'false'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Build universal Full APK
+        run: gradle :full:assembleRelease --no-daemon --stacktrace
+      - name: Sign test APK and verify
+        id: apk
+        shell: bash
+        env:
+          GPDF_SIGNING_KEY_B64: ${{ secrets.GPDF_SIGNING_KEY_B64 }}
+          GPDF_KEYSTORE_PASSWORD: ${{ secrets.GPDF_KEYSTORE_PASSWORD }}
+          GPDF_KEY_ALIAS: ${{ secrets.GPDF_KEY_ALIAS }}
+          GPDF_KEY_PASSWORD: ${{ secrets.GPDF_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          stamp="$(TZ=Europe/Moscow date +%Y-%m-%d_%H%M)"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          umask 077
+          key="$RUNNER_TEMP/gpdf-full.jks"
+          trap 'rm -f "$key"' EXIT
+          if [[ -n "$GPDF_SIGNING_KEY_B64" ]]; then
+            printf '%s' "$GPDF_SIGNING_KEY_B64" | base64 --decode > "$key"
+          else
+            # Temporary test signature only. Never publish this key as a production key.
+            export GPDF_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+            export GPDF_KEY_PASSWORD="$GPDF_KEYSTORE_PASSWORD"
+            export GPDF_KEY_ALIAS="gpdf-full-test"
+            keytool -genkeypair -keystore "$key" -storepass:env GPDF_KEYSTORE_PASSWORD -keypass:env GPDF_KEY_PASSWORD -alias "$GPDF_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 365 -dname "CN=G PDF Viewer Full Test" -noprompt
+          fi
+          apk="G_PDF_Viewer_Full_Test_${stamp}.apk"
+          "$tools/zipalign" -P 16 -f 4 full/build/outputs/apk/release/full-release-unsigned.apk "$RUNNER_TEMP/full-aligned.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$GPDF_KEY_ALIAS" --ks-pass env:GPDF_KEYSTORE_PASSWORD --key-pass env:GPDF_KEY_PASSWORD --out "$apk" "$RUNNER_TEMP/full-aligned.apk"
+          "$tools/apksigner" verify --verbose "$apk"
+          python3 - "$apk" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              libs=[n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')]
+              abis=sorted({n.split('/')[1] for n in libs})
+              assert 'arm64-v8a' in abis and 'armeabi-v7a' in abis, abis
+              assert any('pdfium' in n.lower() for n in libs), libs
+              print('Native PDFium libraries:', *libs, sep='\n')
+          PY
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+          echo "stamp=$stamp" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: G_PDF_Viewer_Full_Test_${{ steps.apk.outputs.stamp }}
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
