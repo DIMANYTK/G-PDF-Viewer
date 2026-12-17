@@ -3,4 +3,6 @@
  <path android:fillColor="#E4F6F1" android:pathData="M29,21 L63,21 L80,38 L80,85 L29,85 Z"/>
  <path android:fillColor="#A6D8CD" android:pathData="M63,21 L63,38 L80,38 Z"/>
  <path android:strokeColor="#376C66" android:strokeWidth="4" android:strokeLineCap="round" android:pathData="M40,52 L69,52 M40,62 L69,62 M40,72 L58,72"/>
+ <path android:fillColor="#376C66" android:pathData="M24,70 H84 V91 H24 Z"/>
+ <path android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M32,75 V86 H40 M46,75 V86 M52,75 H64 M58,75 V86 M76,75 H69 V86 H76 M69,80.5 H75"/>
 </vector>
