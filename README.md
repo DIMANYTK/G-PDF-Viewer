@@ -10,3 +10,5 @@ Free for personal, educational, and non-commercial use. Commercial use requires 
 Full terms: [LICENSE](LICENSE).
 
 Commercial licensing inquiries: [Telegram](https://t.me/dimanytk) or [Twitter/X](https://x.com/dimanytk) — @dimanytk.
+
+Vibe-coded with ChatGPT.
