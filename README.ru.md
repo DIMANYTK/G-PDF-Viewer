@@ -11,3 +11,5 @@
 Полные условия: [LICENSE](LICENSE).
 
 Связь по коммерческому лицензированию: [Telegram](https://t.me/dimanytk) или [Twitter/X](https://x.com/dimanytk) — @dimanytk.
+
+Нанейрослопил с чатомджбт 🤙.
