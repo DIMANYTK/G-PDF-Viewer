@@ -1,0 +1,39 @@
+name: Build Lite APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK
+        run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
+      - name: Build APK
+        id: build
+        shell: bash
+        env:
+          GPDF_SIGNING_KEY_B64: ${{ secrets.GPDF_SIGNING_KEY_B64 }}
+          GPDF_KEYSTORE_PASSWORD: ${{ secrets.GPDF_KEYSTORE_PASSWORD }}
+          GPDF_KEY_ALIAS: ${{ secrets.GPDF_KEY_ALIAS }}
+          GPDF_KEY_PASSWORD: ${{ secrets.GPDF_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$GPDF_SIGNING_KEY_B64" ]]; then
+            umask 077
+            export GPDF_KEYSTORE="$RUNNER_TEMP/gpdf.jks"
+            printf '%s' "$GPDF_SIGNING_KEY_B64" | base64 --decode > "$GPDF_KEYSTORE"
+            trap 'rm -f "$GPDF_KEYSTORE"' EXIT
+          fi
+          bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: G_PDF_Viewer_${{ steps.build.outputs.stamp }}
+          path: ${{ steps.build.outputs.apk }}
+          if-no-files-found: error
