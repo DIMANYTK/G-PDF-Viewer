@@ -5,6 +5,8 @@ import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.graphics.*;
 import android.graphics.pdf.PdfRenderer;
+import android.os.Build;
+import java.util.function.Consumer;
 import android.view.*;
 import android.widget.OverScroller;
 import android.util.LruCache;
@@ -24,6 +26,17 @@ public final class StripView extends View {
         @Override protected int sizeOf(String k,Bitmap b){return b.getAllocationByteCount();}
     };
     private PdfRenderer renderer;
+    private File cachedFile;
+    private volatile boolean released;
+    private volatile int textRequest;
+    private FullText.Selection selected;
+    private Consumer<FullText.Selection> selectionListener=s->{};
+    private boolean selectDrag;
+    private int handleDrag; private int fixedIndex; private float handleDX,handleDY;
+    private Runnable selectionPositionChanged=()->{};
+    private int anchorPage=-1, anchorStart, anchorEnd;
+    private float lastTouchX,lastTouchY;
+    private long lastRangeRequest;
     private volatile int generation;
     private int[] pw={},ph={};
     private double[] tops={};
@@ -63,7 +76,8 @@ public final class StripView extends View {
                 return true;
             }
             @Override public boolean onDoubleTap(MotionEvent e){float fit=fitScale();zoom(scale>fit*1.35?fit:fit*2,e.getX(),e.getY());return true;}
-            @Override public boolean onSingleTapConfirmed(MotionEvent e){toolbarToggle.run();return true;}
+            @Override public boolean onSingleTapConfirmed(MotionEvent e){if(selected!=null){clearSelection();return true;}toolbarToggle.run();return true;}
+            @Override public void onLongPress(MotionEvent e){if(!scaling && !pinch.isInProgress()){selectDrag=true;anchorPage=-1;selectWord(e.getX(),e.getY());}}
         });
     }
     public void setToolbarToggle(Runnable r){toolbarToggle=r;}
@@ -73,19 +87,30 @@ public final class StripView extends View {
     private float fitScale(){return (float)Math.max(MIN,Math.min(MAX,(getWidth()-12*density)/Math.max(1,docWidth)));}
     public void fitWidth(){if(ready)zoom(fitScale(),getWidth()/2f,getHeight()/2f);}
     public void open(Uri uri){
-        int g=++generation;ready=false;status="Loading PDF…";cache.evictAll();latest.set(Collections.emptyList());invalidate();
+        int g=++generation;++textRequest;selected=null;selectDrag=false;handleDrag=0;anchorPage=-1;ready=false;status="Loading PDF…";cache.evictAll();latest.set(Collections.emptyList());invalidate();
         worker.execute(()->{
             try{
-                if(renderer!=null){renderer.close();renderer=null;}
+                closeDocument();
+                
                 ParcelFileDescriptor fd=getContext().getContentResolver().openFileDescriptor(uri,"r");
                 if(fd==null)throw new IOException("No file descriptor");
-                try{renderer=new PdfRenderer(fd);}catch(Exception e){try{fd.close();}catch(Exception ignored){}throw e;}
+                if(fd.getStatSize()<0){
+                    fd.close();
+                    cachedFile=File.createTempFile("gpdf-",".pdf",getContext().getCacheDir());
+                    try(InputStream in=getContext().getContentResolver().openInputStream(uri);OutputStream out=new FileOutputStream(cachedFile)){
+                        if(in==null)throw new IOException("Cannot read PDF");
+                        byte[] buffer=new byte[65536];int read;
+                        while((read=in.read(buffer))!=-1){if(g!=generation)return;out.write(buffer,0,read);}
+                    }
+                    fd=ParcelFileDescriptor.open(cachedFile,ParcelFileDescriptor.MODE_READ_ONLY);
+                }
+                try{renderer=new PdfRenderer(fd);}catch(Exception|LinkageError e){try{fd.close();}catch(Exception ignored){}throw e;}
                 int n=renderer.getPageCount();if(n<1)throw new IOException("Empty PDF");
                 int[] w=new int[n],h=new int[n];double[] t=new double[n];double total=0,mw=0;
                 for(int i=0;i<n;i++){
                     if(g!=generation)return;
                     try(PdfRenderer.Page page=renderer.openPage(i)){
-                        w[i]=page.getWidth();h[i]=page.getHeight();t[i]=total;total+=h[i]+GAP;mw=Math.max(mw,w[i]);
+                        w[i]=Math.max(1,page.getWidth());h[i]=Math.max(1,page.getHeight());t[i]=total;total+=h[i]+GAP;mw=Math.max(mw,w[i]);
                     }
                 }
                 final double width=mw,height=total-GAP;
@@ -93,7 +118,7 @@ public final class StripView extends View {
                     if(g!=generation)return;
                     pw=w;ph=h;tops=t;docWidth=width;docHeight=height;scale=fitScale();x=y=0;ready=true;status="";showScroll();zoomChanged.run();invalidate();
                 });
-            }catch(Exception e){post(()->{if(g==generation){status="Cannot open PDF\n"+e.getClass().getSimpleName();invalidate();}});}
+            }catch(Exception|LinkageError e){closeDocument();post(()->{if(g==generation){status="Cannot open PDF\n"+e.getClass().getSimpleName();invalidate();}});}
         });
     }
     private double maxX(){return Math.max(0,docWidth*scale-getWidth());}
@@ -106,7 +131,7 @@ public final class StripView extends View {
         double wx=(fx-ox())/scale,wy=(fy-oy())/scale;
         scale=Math.max(MIN,Math.min(MAX,n));x=wx*scale-fx;y=wy*scale-fy;clamp();showScroll();zoomChanged.run();invalidate();
     }
-    private void showScroll(){scrollVisible=true;removeCallbacks(hide);if(!drag)postDelayed(hide,1300);}
+    private void showScroll(){selectionPositionChanged.run();scrollVisible=true;removeCallbacks(hide);if(!drag)postDelayed(hide,1300);}
     private float scrollMargin(){return Math.min(42*density,getHeight()/2f);}
     private float thumbY(){float m=scrollMargin();return m+(float)(maxY()==0?0:y/maxY())*Math.max(0,getHeight()-2*m);}
     private String pageLabel(){int i=first(Math.max(0,Math.min(docHeight,(getHeight()/2f-oy())/scale)));return (i+1)+" / "+pw.length;}
@@ -126,6 +151,30 @@ public final class StripView extends View {
     @Override protected void onSizeChanged(int w,int h,int ow,int oh){super.onSizeChanged(w,h,ow,oh);if(ready){if(ow==0)scale=fitScale();clamp();}}
     @Override public boolean onTouchEvent(MotionEvent e){
         if(!ready)return true;
+        if(e.getActionMasked()==MotionEvent.ACTION_DOWN && selected!=null){
+            int hit=hitHandle(e.getX(),e.getY());
+            if(hit!=0){
+                handleDrag=hit; scroller.forceFinished(true);
+                PointF p=handlePoint(hit);
+                handleDX=p.x-e.getX();handleDY=p.y-e.getY()-10*density;
+                anchorPage=selected.hit.page;
+                fixedIndex=hit==1?selected.hit.start+selected.hit.count-1:selected.hit.start;
+                performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE);
+                selectionPositionChanged.run();return true;
+            }
+        }
+        if(handleDrag!=0){
+            int action=e.getActionMasked();
+            if(action==MotionEvent.ACTION_MOVE||action==MotionEvent.ACTION_UP){
+                float xx=e.getX()+handleDX,yy=e.getY()+handleDY;
+                long now=android.os.SystemClock.uptimeMillis();
+                if(action==MotionEvent.ACTION_UP||now-lastRangeRequest>35){lastRangeRequest=now;moveHandle(xx,yy);}
+            }
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL||e.getPointerCount()>1){
+                handleDrag=0;anchorPage=-1;selectionPositionChanged.run();invalidate();
+            }
+            return true;
+        }
         if(e.getActionMasked()==MotionEvent.ACTION_DOWN&&maxY()>0&&thumbHit(e.getX(),e.getY())){
             dragOffset=e.getY()-thumbY();
             drag=true;scroller.forceFinished(true);showScroll();
@@ -133,6 +182,18 @@ public final class StripView extends View {
         if(drag){
             if(e.getActionMasked()!=MotionEvent.ACTION_CANCEL)dragTo(e.getY());
             if(e.getActionMasked()==MotionEvent.ACTION_UP||e.getActionMasked()==MotionEvent.ACTION_CANCEL){drag=false;showScroll();}
+            return true;
+        }
+        lastTouchX=e.getX();lastTouchY=e.getY();
+        if(selectDrag){
+            if(e.getActionMasked()==MotionEvent.ACTION_MOVE&&anchorPage>=0){
+                long now=android.os.SystemClock.uptimeMillis();
+                if(now-lastRangeRequest>70){lastRangeRequest=now;extendSelection(e.getX(),e.getY());}
+            }
+            if(e.getActionMasked()==MotionEvent.ACTION_UP||e.getActionMasked()==MotionEvent.ACTION_CANCEL||e.getPointerCount()>1){
+                if(e.getActionMasked()==MotionEvent.ACTION_UP&&anchorPage>=0)extendSelection(e.getX(),e.getY());
+                selectDrag=false;anchorPage=-1;MotionEvent cancel=MotionEvent.obtain(e);cancel.setAction(MotionEvent.ACTION_CANCEL);gesture.onTouchEvent(cancel);pinch.onTouchEvent(cancel);cancel.recycle();showScroll();selectionPositionChanged.run();
+            }
             return true;
         }
         pinch.onTouchEvent(e);if(!pinch.isInProgress())gesture.onTouchEvent(e);
@@ -171,7 +232,12 @@ public final class StripView extends View {
                 if(b!=null){float f=scale/l;c.drawBitmap(b,null,new RectF(left+k*f,top+j*f,left+(k+w)*f,top+(j+h)*f),p);}
                 else if(tiles.size()<110)tiles.add(job);
             }
+            if(selected!=null && selected.hit.page==i){
+                p.setColor(0x665599FF);
+                for(RectF box:selected.boxes)c.drawRect(left+box.left*scale,top+box.top*scale,left+box.right*scale,top+box.bottom*scale,p);
+            }
         }
+        drawSelectionHandles(c);
         List<Job> next=new ArrayList<>();next.addAll(previews);next.addAll(tiles);latest.set(next);pump();
         if((scrollVisible||drag)&&maxY()>0){
             float py=thumbY(), half=(drag?36:30)*density, exposed=(drag?43:35)*density;
@@ -190,25 +256,128 @@ public final class StripView extends View {
             arrows.moveTo(cx-k,py+8*density);arrows.lineTo(cx,py+13*density);arrows.lineTo(cx+k,py+8*density);c.drawPath(arrows,p);p.setStyle(Paint.Style.FILL);
         }
     }
-    private void pump(){
-        if(latest.get().isEmpty()||!pumping.compareAndSet(false,true))return;
+    public void setSelectionPositionChanged(Runnable r){selectionPositionChanged=r;}
+    public boolean isSelecting(){return selectDrag||handleDrag!=0;}
+    private RectF screenBox(RectF b,int i){
+        float l=(float)(ox()+(docWidth-pw[i])*scale/2),t=(float)(oy()+tops[i]*scale);
+        return new RectF(l+b.left*scale,t+b.top*scale,l+b.right*scale,t+b.bottom*scale);
+    }
+    public void selectionBounds(Rect out){
+        out.setEmpty();
+        if(selected==null)return;
+        for(RectF b:selected.boxes){RectF q=screenBox(b,selected.hit.page);if(q.intersect(0,0,getWidth(),getHeight())){Rect r=new Rect();q.roundOut(r);out.union(r);}}
+    }
+    private PointF handlePoint(int end){
+        if(selected==null||selected.boxes.isEmpty())return null;
+        RectF b=screenBox(selected.boxes.get(end==1?0:selected.boxes.size()-1),selected.hit.page);
+        return new PointF(end==1?b.left:b.right,b.bottom);
+    }
+    private int hitHandle(float x,float y){
+        float best=28*density;int hit=0;
+        for(int i=1;i<=2;i++){PointF q=handlePoint(i);if(q==null)continue;float d=(float)Math.hypot(x-(q.x+(i==1?-7:7)*density),y-(q.y+9*density));if(d<best){best=d;hit=i;}}
+        return hit;
+    }
+    private void drawSelectionHandles(Canvas c){
+        if(selected==null)return;
+        p.setColor(0xff1a73e8);p.setStyle(Paint.Style.FILL);
+        for(int i=1;i<=2;i++){
+            PointF q=handlePoint(i);if(q==null||q.y<0||q.y>getHeight())continue;
+            float r=9*density, cx=q.x+(i==1?-r:r),cy=q.y+r;
+            Path path=new Path();path.moveTo(q.x,q.y);path.lineTo(cx,q.y);path.arcTo(cx-r,cy-r,cx+r,cy+r,-90,i==1?-270:270,false);path.close();c.drawPath(path,p);
+        }
+    }
+    private void moveHandle(float px,float py){
+        int i=anchorPage;if(i<0||selected==null)return;
+        int g=generation,request=++textRequest,w=pw[i],h=ph[i],fixed=fixedIndex,which=handleDrag;
+        float xx=Math.max(0,Math.min(w,pageX(i,px))),yy=Math.max(0,Math.min(h,pageY(i,py)));
         worker.execute(()->{
-            try{
-                while(true){
-                    List<Job> jobs=latest.getAndSet(Collections.emptyList());if(jobs.isEmpty())break;
-                    for(Job j:jobs){
-                        if(j.g!=generation)break;if(!latest.get().isEmpty())break;
-                        if(cache.get(j.key)!=null||renderer==null)continue;
-                        try(PdfRenderer.Page page=renderer.openPage(j.page)){
-                            Bitmap b=Bitmap.createBitmap(j.w,j.h,Bitmap.Config.ARGB_8888);b.eraseColor(Color.WHITE);
-                            Matrix m=new Matrix();m.setScale(j.level,j.level);m.postTranslate(-j.left,-j.top);
-                            page.render(b,null,m,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-                            if(j.g==generation){cache.put(j.key,b);postInvalidateOnAnimation();}
-                        }catch(Exception e){android.util.Log.w("GPdfProbe","Render tile failed",e);}
-                    }
-                }
-            }finally{pumping.set(false);post(()->pump());}
+            if(g!=generation||request!=textRequest||renderer==null)return;
+            try(PdfRenderer.Page page=renderer.openPage(i)){
+                FullText.Selection value=FullText.move(page,i,fixed,which,xx,yy);
+                post(()->{if(g==generation&&request==textRequest&&!released&&value!=null&&!value.boxes.isEmpty()){
+                    boolean changed=selected==null||selected.hit.start!=value.hit.start||selected.hit.count!=value.hit.count;
+                    selected=value;if(changed&&handleDrag!=0)performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE);
+                    invalidate();selectionListener.accept(value);
+                }});
+            }catch(Exception e){android.util.Log.w("GPdfLite","Handle move failed",e);}
         });
     }
-    public void release(){++generation;latest.set(Collections.emptyList());removeCallbacks(hide);worker.execute(()->{if(renderer!=null)renderer.close();renderer=null;});worker.shutdown();}
+    public void selectAllText(){
+        if(!ready)return;
+        int i=selected==null?currentPage():selected.hit.page,g=generation,request=++textRequest,w=pw[i],h=ph[i];
+        worker.execute(()->{
+            if(g!=generation||request!=textRequest||renderer==null)return;
+            try(PdfRenderer.Page page=renderer.openPage(i)){
+                FullText.Selection value=FullText.all(page,i);
+                post(()->{if(g==generation&&request==textRequest&&!released&&value!=null){selected=value;invalidate();selectionListener.accept(value);}});
+            }catch(Exception e){android.util.Log.w("GPdfLite","Select all failed",e);}
+        });
+    }
+    private void pump(){
+        if(released||latest.get().isEmpty()||!pumping.compareAndSet(false,true))return;
+        worker.execute(()->{
+            try{
+                while(!released){
+                    List<Job> jobs=latest.getAndSet(Collections.emptyList());if(jobs.isEmpty())break;
+                    int budget=0;
+                    for(int ji=0;ji<jobs.size();ji++){
+                        Job j=jobs.get(ji);
+                        if(j.g!=generation)break;if(!latest.get().isEmpty())break;
+                        if(cache.get(j.key)!=null||renderer==null)continue;
+                        if(budget++>=6){latest.compareAndSet(Collections.emptyList(),new ArrayList<>(jobs.subList(ji,jobs.size())));break;}
+                        try(PdfRenderer.Page page=renderer.openPage(j.page)){
+                            Bitmap b=Bitmap.createBitmap(j.w,j.h,Bitmap.Config.ARGB_8888);b.eraseColor(Color.WHITE);
+                            Matrix matrix=new Matrix();matrix.setScale(j.level,j.level);matrix.postTranslate(-j.left,-j.top);
+                            page.render(b,null,matrix,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                            if(j.g==generation){cache.put(j.key,b);postInvalidateOnAnimation();}
+                        }catch(Exception|LinkageError e){android.util.Log.w("GPdfLite","Render tile failed",e);}
+                    }
+                    break; // yield the worker to queued selection and document tasks
+                }
+            }finally{pumping.set(false);post(()->{if(!released&&!latest.get().isEmpty())pump();});}
+        });
+    }
+    private void closeDocument(){
+        try{if(renderer!=null)renderer.close();}catch(Exception e){android.util.Log.w("GPdfLite","Close failed",e);}finally{renderer=null;if(cachedFile!=null){cachedFile.delete();cachedFile=null;}}
+    }
+    public void setSelectionListener(Consumer<FullText.Selection> listener){selectionListener=listener;}
+    public void clearSelection(){++textRequest;selected=null;selectDrag=false;handleDrag=0;anchorPage=-1;invalidate();selectionListener.accept(null);}
+    public int currentPage(){return ready?first(Math.max(0,Math.min(docHeight,(getHeight()/2f-oy())/scale))):0;}
+    private int pageAt(float px,float py){
+        if(!ready)return -1;
+        int i=first(Math.max(0,(py-oy())/scale));
+        double left=ox()+(docWidth-pw[i])*scale/2, top=oy()+tops[i]*scale;
+        return px>=left&&px<=left+pw[i]*scale&&py>=top&&py<=top+ph[i]*scale?i:-1;
+    }
+    private float pageX(int i,float px){return (float)((px-ox()-(docWidth-pw[i])*scale/2)/scale);}
+    private float pageY(int i,float py){return (float)((py-oy()-tops[i]*scale)/scale);}
+    private void selectWord(float px,float py){
+        if(Build.VERSION.SDK_INT<35){selectDrag=false;android.widget.Toast.makeText(getContext(),"Text selection on this Android version requires G PDF Viewer Full",android.widget.Toast.LENGTH_SHORT).show();return;}
+        int i=pageAt(px,py);if(i<0){selectDrag=false;return;}
+        int g=generation, request=++textRequest,w=pw[i],h=ph[i];float xx=pageX(i,px),yy=pageY(i,py);
+        worker.execute(()->{
+            FullText.Selection result=null;
+            try{if(g==generation&&renderer!=null)try(PdfRenderer.Page page=renderer.openPage(i)){result=FullText.word(page,i,xx,yy);}}
+            catch(Exception e){android.util.Log.w("GPdfLite","Selection failed",e);}
+            FullText.Selection value=result;
+            post(()->{if(g!=generation||request!=textRequest||released)return;selected=value;
+                if(value!=null&&!value.text.trim().isEmpty())performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                if(value!=null&&selectDrag){anchorPage=i;anchorStart=value.hit.start;anchorEnd=anchorStart+value.hit.count;extendSelection(lastTouchX,lastTouchY);}
+                if(value==null)selectDrag=false;
+                invalidate();selectionListener.accept(value);});
+        });
+    }
+    private void extendSelection(float px,float py){
+        int i=anchorPage;if(i<0||pageAt(px,py)!=i)return;
+        int g=generation,request=++textRequest,w=pw[i],h=ph[i],start=anchorStart,end=anchorEnd;
+        float xx=pageX(i,px),yy=pageY(i,py);
+        worker.execute(()->{
+            if(g!=generation||request!=textRequest||renderer==null)return;
+            try(PdfRenderer.Page page=renderer.openPage(i)){
+                FullText.Selection value=FullText.extend(page,i,start,end,xx,yy);if(value==null)return;
+                post(()->{if(g==generation&&request==textRequest&&!released){selected=value;invalidate();selectionListener.accept(value);}});
+            }catch(Exception e){android.util.Log.w("GPdfLite","Selection failed",e);}
+        });
+    }
+    public void release(){released=true;++generation;++textRequest;latest.set(Collections.emptyList());removeCallbacks(hide);worker.execute(this::closeDocument);worker.shutdown();}
 }

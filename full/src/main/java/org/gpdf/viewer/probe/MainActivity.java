@@ -51,7 +51,7 @@ public class MainActivity extends Activity {
         bar.addView(menu,new LinearLayout.LayoutParams(dp(48),dp(48)));
         reader.addView(bar,new LinearLayout.LayoutParams(-1,dp(56)));
         canvas=new FrameLayout(this);strip=new StripView(this);strip.dark=dark;canvas.addView(strip,new FrameLayout.LayoutParams(-1,-1));
-        strip.setSelectionListener(this::selectedText);
+        strip.setSelectionListener(this::selectedText);strip.setSelectionPositionChanged(this::updateSelectionMenu);
         strip.setToolbarToggle(()->{if(uri!=null)bar.setVisibility(bar.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE);});
         open=text("Open PDF",16,ACCENT);open.setGravity(Gravity.CENTER);open.setPadding(dp(18),0,dp(18),0);open.setBackground(ripple(0xffe6edf6,12));
         FrameLayout.LayoutParams o=new FrameLayout.LayoutParams(-2,dp(48),Gravity.CENTER);o.topMargin=dp(106);canvas.addView(open,o);open.setOnClickListener(v->pick());
@@ -214,6 +214,7 @@ public class MainActivity extends Activity {
         l.addView(item,new LinearLayout.LayoutParams(-1,dp(48)));
     }
     private void settings(){
+        if(textMode!=null)textMode.finish();
         if(settingsPanel!=null)return;
         reader.setVisibility(View.GONE);settingsPanel=column();settingsPanel.setBackgroundColor(PAPER);
         root.addView(settingsPanel,new LinearLayout.LayoutParams(-1,-1));
@@ -243,22 +244,33 @@ public class MainActivity extends Activity {
         android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
         clipboard.setPrimaryClip(ClipData.newPlainText("PDF text",value));Toast.makeText(this,"Copied",Toast.LENGTH_SHORT).show();
     }
+    private void updateSelectionMenu(){
+        if(textMode==null)return;
+        if(strip.isSelecting())textMode.hide(600);
+        else {textMode.hide(0);textMode.invalidateContentRect();}
+    }
     private void selectedText(FullText.Selection selection){
         currentSelection=selection;
         if(selection==null||selection.text.trim().isEmpty()){if(textMode!=null){ActionMode mode=textMode;textMode=null;mode.finish();}return;}
-        if(textMode!=null)return;
-        textMode=startActionMode(new ActionMode.Callback(){
+        if(textMode!=null){updateSelectionMenu();return;}
+        textMode=strip.startActionMode(new ActionMode.Callback2(){
             public boolean onCreateActionMode(ActionMode mode,Menu menu){
-                menu.add(0,1,0,"Copy").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
-                menu.add(0,2,1,"Page text").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);return true;
+                menu.add(0,1,0,android.R.string.copy).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+                menu.add(0,2,1,android.R.string.selectAll).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
+                menu.add(0,3,2,"Share").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);return true;
             }
             public boolean onPrepareActionMode(ActionMode mode,Menu menu){return false;}
+            public void onGetContentRect(ActionMode mode,View view,Rect out){strip.selectionBounds(out);}
             public boolean onActionItemClicked(ActionMode mode,MenuItem item){
-                if(item.getItemId()==1&&currentSelection!=null){copyText(currentSelection.text);mode.finish();return true;}
-                if(item.getItemId()==2){int page=currentSelection==null?strip.currentPage():currentSelection.hit.page;mode.finish();pageText(page);return true;}return false;
+                if(currentSelection==null)return false;
+                if(item.getItemId()==1){copyText(currentSelection.text);mode.finish();return true;}
+                if(item.getItemId()==2){strip.selectAllText();return true;}
+                if(item.getItemId()==3){String value=currentSelection.text;mode.finish();Intent share=new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,value);startActivity(Intent.createChooser(share,"Share text"));return true;}
+                return false;
             }
             public void onDestroyActionMode(ActionMode mode){textMode=null;currentSelection=null;strip.clearSelection();}
         },ActionMode.TYPE_FLOATING);
+        updateSelectionMenu();
     }
     private void pageText(){pageText(strip.currentPage());}
     private void pageText(int page){
@@ -314,7 +326,7 @@ public class MainActivity extends Activity {
     }
     private void link(String url){try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}catch(Exception e){Toast.makeText(this,url,Toast.LENGTH_LONG).show();}}
     private void closeSettings(){if(settingsPanel!=null){root.removeView(settingsPanel);settingsPanel=null;reader.setVisibility(View.VISIBLE);}}
-    @Override public void onBackPressed(){if(menuOverlay!=null)dismissMenu();else if(settingsPanel!=null)closeSettings();else super.onBackPressed();}
+    @Override public void onBackPressed(){if(textMode!=null)textMode.finish();else if(menuOverlay!=null)dismissMenu();else if(settingsPanel!=null)closeSettings();else super.onBackPressed();}
     @Override public void onConfigurationChanged(android.content.res.Configuration c){dismissMenu();super.onConfigurationChanged(c);}
     @Override public void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);if(uri!=null)b.putString("uri",uri.toString());}
     @Override protected void onDestroy(){destroyed=true;dismissMenu();if(textMode!=null)textMode.finish();strip.release();super.onDestroy();}

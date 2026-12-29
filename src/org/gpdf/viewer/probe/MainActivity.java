@@ -24,6 +24,8 @@ public class MainActivity extends Activity {
     private int menuPointerId=-1;
     private int menuLeft,menuTop,menuWidth;
     private Runnable menuHold;
+    private ActionMode textMode;
+    private FullText.Selection currentSelection;
     private int dp(float a){return Math.round(a*getResources().getDisplayMetrics().density);}
     @Override public void onCreate(Bundle b){
         super.onCreate(b);prefs=getSharedPreferences("settings",MODE_PRIVATE);
@@ -44,6 +46,7 @@ public class MainActivity extends Activity {
         bar.addView(menu,new LinearLayout.LayoutParams(dp(48),dp(48)));
         reader.addView(bar,new LinearLayout.LayoutParams(-1,dp(56)));
         canvas=new FrameLayout(this);strip=new StripView(this);strip.dark=dark;canvas.addView(strip,new FrameLayout.LayoutParams(-1,-1));
+        strip.setSelectionListener(this::selectedText);strip.setSelectionPositionChanged(this::updateSelectionMenu);
         strip.setToolbarToggle(()->{if(uri!=null)bar.setVisibility(bar.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE);});
         open=text("Open PDF",16,ACCENT);open.setGravity(Gravity.CENTER);open.setPadding(dp(18),0,dp(18),0);open.setBackground(ripple(0xffe6edf6,12));
         FrameLayout.LayoutParams o=new FrameLayout.LayoutParams(-2,dp(48),Gravity.CENTER);o.topMargin=dp(106);canvas.addView(open,o);open.setOnClickListener(v->pick());
@@ -84,7 +87,7 @@ public class MainActivity extends Activity {
     }
     private void pick(){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("application/pdf").addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,2);}
     @Override protected void onActivityResult(int r,int c,Intent data){super.onActivityResult(r,c,data);if(r==2&&c==RESULT_OK&&data!=null&&data.getData()!=null){Uri u=data.getData();try{getContentResolver().takePersistableUriPermission(u,Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}open(u);}}
-    private void open(Uri u){uri=u;String n=u.getLastPathSegment();try(Cursor c=getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst())n=c.getString(0);}catch(Exception ignored){}title.setText(n==null?"Document":n);bar.setVisibility(View.VISIBLE);open.setVisibility(View.GONE);strip.open(u);updateFit();}
+    private void open(Uri u){if(textMode!=null)textMode.finish();uri=u;String n=u.getLastPathSegment();try(Cursor c=getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst())n=c.getString(0);}catch(Exception ignored){}title.setText(n==null?"Document":n);bar.setVisibility(View.VISIBLE);open.setVisibility(View.GONE);strip.open(u);updateFit();}
     private void updateFit(){fit.setVisibility(uri!=null&&prefs.getBoolean("fit",false)?View.VISIBLE:View.GONE);}
     private void share(){Intent s=new Intent(Intent.ACTION_SEND).setType("application/pdf").putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);s.setClipData(ClipData.newRawUri("PDF",uri));startActivity(Intent.createChooser(s,"Share PDF"));}
     // Keep the popup in the same window: the original DOWN/MOVE/UP stream
@@ -196,6 +199,7 @@ public class MainActivity extends Activity {
         l.addView(item,new LinearLayout.LayoutParams(-1,dp(48)));
     }
     private void settings(){
+        if(textMode!=null)textMode.finish();
         if(settingsPanel!=null)return;
         reader.setVisibility(View.GONE);settingsPanel=column();settingsPanel.setBackgroundColor(PAPER);
         root.addView(settingsPanel,new LinearLayout.LayoutParams(-1,-1));
@@ -205,7 +209,7 @@ public class MainActivity extends Activity {
         menuRow(l,"settings","Theme: "+prefs.getString("theme","System"),()->{String[] modes={"System","Light","Dark"};new AlertDialog.Builder(this).setTitle("Theme").setItems(modes,(d,i)->{prefs.edit().putString("theme",modes[i]).apply();recreate();}).show();});Switch s=new Switch(this);s.setText("Fit Page (Beta)");s.setTextColor(INK);s.setTextSize(16);s.setChecked(prefs.getBoolean("fit",false));s.setSwitchPadding(dp(16));s.setThumbTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked},new int[]{}},new int[]{ACCENT,0xffd5d8dd}));s.setTrackTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked},new int[]{}},new int[]{0xffa3b9d1,0xffb6bac1}));s.setOnCheckedChangeListener((b,c)->{prefs.edit().putBoolean("fit",c).apply();updateFit();});l.addView(s,new LinearLayout.LayoutParams(-1,dp(54)));
         View line=new View(this);line.setBackgroundColor(0xffe1e3e7);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(1));lp.topMargin=dp(12);lp.bottomMargin=dp(20);l.addView(line,lp);
         l.addView(text("About",13,MUTED));TextView t=text("G PDF Viewer",19,INK);t.setPadding(0,dp(12),0,dp(4));l.addView(t);l.addView(text("0.6 · Lite\nSystem PdfRenderer · 0.05–64×",14,MUTED));
-        TextView fullHint=text("Having trouble displaying PDFs? Try the free full version of G PDF Viewer with a built-in PDF engine when it becomes available.",14,INK);fullHint.setPadding(0,dp(12),0,dp(12));l.addView(fullHint);
+        TextView fullHint=text("Having trouble displaying PDFs? Try the free full version of G PDF Viewer with a built-in PDF engine (required for text selection on Android 11).",14,INK);fullHint.setPadding(0,dp(12),0,dp(12));l.addView(fullHint);
         menuRow(l,"report","Report an issue",()->{Intent i=new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT,"G PDF Viewer 0.6 – issue").putExtra(Intent.EXTRA_TEXT,"G PDF Viewer 0.6\nAndroid "+Build.VERSION.RELEASE+"\nDevice: "+Build.MODEL+"\nIssue: ");startActivity(Intent.createChooser(i,"Share issue report"));});
         l.addView(text("Developer",13,MUTED));
         menuRow(l,"telegram","Telegram · @dimanytk",()->link("https://t.me/dimanytk"));
@@ -218,10 +222,43 @@ public class MainActivity extends Activity {
         menuRow(l,"open","Android developer documentation",()->link("https://developer.android.com/"));
         TextView credit=text("Vibe-coded with ChatGPT ♡",11,MUTED);credit.setGravity(Gravity.CENTER);credit.setPadding(0,dp(24),0,dp(8));l.addView(credit);
     }
+    private void copyText(String value){
+        if(value==null||value.trim().isEmpty())return;
+        android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+        clipboard.setPrimaryClip(ClipData.newPlainText("PDF text",value));Toast.makeText(this,"Copied",Toast.LENGTH_SHORT).show();
+    }
+    private void updateSelectionMenu(){
+        if(textMode==null)return;
+        if(strip.isSelecting())textMode.hide(600);
+        else {textMode.hide(0);textMode.invalidateContentRect();}
+    }
+    private void selectedText(FullText.Selection selection){
+        currentSelection=selection;
+        if(selection==null||selection.text.trim().isEmpty()){if(textMode!=null){ActionMode mode=textMode;textMode=null;mode.finish();}return;}
+        if(textMode!=null){updateSelectionMenu();return;}
+        textMode=strip.startActionMode(new ActionMode.Callback2(){
+            public boolean onCreateActionMode(ActionMode mode,Menu menu){
+                menu.add(0,1,0,android.R.string.copy).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+                menu.add(0,2,1,android.R.string.selectAll).setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);
+                menu.add(0,3,2,"Share").setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM);return true;
+            }
+            public boolean onPrepareActionMode(ActionMode mode,Menu menu){return false;}
+            public void onGetContentRect(ActionMode mode,View view,Rect out){strip.selectionBounds(out);}
+            public boolean onActionItemClicked(ActionMode mode,MenuItem item){
+                if(currentSelection==null)return false;
+                if(item.getItemId()==1){copyText(currentSelection.text);mode.finish();return true;}
+                if(item.getItemId()==2){strip.selectAllText();return true;}
+                if(item.getItemId()==3){String value=currentSelection.text;mode.finish();Intent share=new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,value);startActivity(Intent.createChooser(share,"Share text"));return true;}
+                return false;
+            }
+            public void onDestroyActionMode(ActionMode mode){textMode=null;currentSelection=null;strip.clearSelection();}
+        },ActionMode.TYPE_FLOATING);
+        updateSelectionMenu();
+    }
     private void link(String url){try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}catch(Exception e){Toast.makeText(this,url,Toast.LENGTH_LONG).show();}}
     private void closeSettings(){if(settingsPanel!=null){root.removeView(settingsPanel);settingsPanel=null;reader.setVisibility(View.VISIBLE);}}
-    @Override public void onBackPressed(){if(menuOverlay!=null)dismissMenu();else if(settingsPanel!=null)closeSettings();else super.onBackPressed();}
+    @Override public void onBackPressed(){if(textMode!=null)textMode.finish();else if(menuOverlay!=null)dismissMenu();else if(settingsPanel!=null)closeSettings();else super.onBackPressed();}
     @Override public void onConfigurationChanged(android.content.res.Configuration c){dismissMenu();super.onConfigurationChanged(c);}
     @Override public void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);if(uri!=null)b.putString("uri",uri.toString());}
-    @Override protected void onDestroy(){dismissMenu();strip.release();super.onDestroy();}
+    @Override protected void onDestroy(){dismissMenu();if(textMode!=null)textMode.finish();strip.release();super.onDestroy();}
 }

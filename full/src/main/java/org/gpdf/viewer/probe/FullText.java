@@ -24,28 +24,29 @@ final class FullText {
     static String read(PdfTextPage text) {
         int n=text.textPageCountChars();
         if(n<=0) return "";
-        String s=text.textPageGetText(0,n);
+        String s=text.textPageGetTextLegacy(0,n);
         return s==null?"":s;
     }
     static Selection range(PdfPage page, PdfTextPage text, Hit hit, int width, int height) {
         int n=text.textPageCountChars();
         int start=Math.max(0,Math.min(hit.start,n)), count=Math.max(0,Math.min(hit.count,n-start));
-        String value=count==0?"":text.textPageGetText(start,count);
+        String value=count==0?"":text.textPageGetTextLegacy(start,count);
         ArrayList<RectF> boxes=new ArrayList<>();
         if(count>0) {
             int rectCount=text.textPageCountRects(start,count);
             for(int i=0;i<rectCount;i++) {
                 RectF b=text.textPageGetRect(i);
                 if(b==null) continue;
-                Rect r=page.mapRectToDevice(0,0,width,height,0,b);
-                RectF rect=new RectF(r);rect.sort();if(!rect.isEmpty()) boxes.add(rect);
+                Rect r=page.mapRectToDevice(0,0,width*4,height*4,0,b);
+                RectF rect=new RectF(r.left/4f,r.top/4f,r.right/4f,r.bottom/4f);rect.sort();if(!rect.isEmpty()) boxes.add(rect);
             }
         }
         return new Selection(new Hit(hit.page,start,count),value==null?"":value,boxes);
     }
     static int charAt(PdfPage page,PdfTextPage text,float x,float y,int width,int height) {
         PointF p=page.mapDeviceCoordsToPage(0,0,width,height,0,Math.round(x),Math.round(y));
-        return text.textPageGetCharIndexAtPos(p.x,p.y,8.0,8.0);
+        int i=text.textPageGetCharIndexAtPos(p.x,p.y,4.0,4.0);
+        return i>=0?i:text.textPageGetCharIndexAtPos(p.x,p.y,12.0,12.0);
     }
     static boolean wordChar(char c) { return !Character.isWhitespace(c) && !Character.isISOControl(c); }
     static Selection word(PdfPage page,PdfTextPage text,int pageIndex,float x,float y,int width,int height) {

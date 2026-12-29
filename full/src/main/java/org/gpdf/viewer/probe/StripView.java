@@ -31,11 +31,13 @@ public final class StripView extends View {
     private PdfiumCore core;
     private PdfDocument renderer;
     private File cachedFile;
-    private boolean released;
+    private volatile boolean released;
     private volatile int textRequest;
     private FullText.Selection selected;
     private Consumer<FullText.Selection> selectionListener=s->{};
     private boolean selectDrag;
+    private int handleDrag; private int fixedIndex; private float handleDX,handleDY;
+    private Runnable selectionPositionChanged=()->{};
     private int anchorPage=-1, anchorStart, anchorEnd;
     private float lastTouchX,lastTouchY;
     private long lastRangeRequest;
@@ -79,7 +81,7 @@ public final class StripView extends View {
             }
             @Override public boolean onDoubleTap(MotionEvent e){float fit=fitScale();zoom(scale>fit*1.35?fit:fit*2,e.getX(),e.getY());return true;}
             @Override public boolean onSingleTapConfirmed(MotionEvent e){if(selected!=null){clearSelection();return true;}toolbarToggle.run();return true;}
-            @Override public void onLongPress(MotionEvent e){selectDrag=true;anchorPage=-1;selectWord(e.getX(),e.getY());}
+            @Override public void onLongPress(MotionEvent e){if(!scaling && !pinch.isInProgress()){selectDrag=true;anchorPage=-1;selectWord(e.getX(),e.getY());}}
         });
     }
     public void setToolbarToggle(Runnable r){toolbarToggle=r;}
@@ -89,7 +91,7 @@ public final class StripView extends View {
     private float fitScale(){return (float)Math.max(MIN,Math.min(MAX,(getWidth()-12*density)/Math.max(1,docWidth)));}
     public void fitWidth(){if(ready)zoom(fitScale(),getWidth()/2f,getHeight()/2f);}
     public void open(Uri uri){
-        int g=++generation;++textRequest;selected=null;selectDrag=false;anchorPage=-1;ready=false;status="Loading PDF…";cache.evictAll();latest.set(Collections.emptyList());invalidate();
+        int g=++generation;++textRequest;selected=null;selectDrag=false;handleDrag=0;anchorPage=-1;ready=false;status="Loading PDF…";cache.evictAll();latest.set(Collections.emptyList());invalidate();
         worker.execute(()->{
             try{
                 closeDocument();
@@ -133,7 +135,7 @@ public final class StripView extends View {
         double wx=(fx-ox())/scale,wy=(fy-oy())/scale;
         scale=Math.max(MIN,Math.min(MAX,n));x=wx*scale-fx;y=wy*scale-fy;clamp();showScroll();zoomChanged.run();invalidate();
     }
-    private void showScroll(){scrollVisible=true;removeCallbacks(hide);if(!drag)postDelayed(hide,1300);}
+    private void showScroll(){selectionPositionChanged.run();scrollVisible=true;removeCallbacks(hide);if(!drag)postDelayed(hide,1300);}
     private float scrollMargin(){return Math.min(42*density,getHeight()/2f);}
     private float thumbY(){float m=scrollMargin();return m+(float)(maxY()==0?0:y/maxY())*Math.max(0,getHeight()-2*m);}
     private String pageLabel(){int i=first(Math.max(0,Math.min(docHeight,(getHeight()/2f-oy())/scale)));return (i+1)+" / "+pw.length;}
@@ -153,6 +155,30 @@ public final class StripView extends View {
     @Override protected void onSizeChanged(int w,int h,int ow,int oh){super.onSizeChanged(w,h,ow,oh);if(ready){if(ow==0)scale=fitScale();clamp();}}
     @Override public boolean onTouchEvent(MotionEvent e){
         if(!ready)return true;
+        if(e.getActionMasked()==MotionEvent.ACTION_DOWN && selected!=null){
+            int hit=hitHandle(e.getX(),e.getY());
+            if(hit!=0){
+                handleDrag=hit; scroller.forceFinished(true);
+                PointF p=handlePoint(hit);
+                handleDX=p.x-e.getX();handleDY=p.y-e.getY()-10*density;
+                anchorPage=selected.hit.page;
+                fixedIndex=hit==1?selected.hit.start+selected.hit.count-1:selected.hit.start;
+                performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE);
+                selectionPositionChanged.run();return true;
+            }
+        }
+        if(handleDrag!=0){
+            int action=e.getActionMasked();
+            if(action==MotionEvent.ACTION_MOVE||action==MotionEvent.ACTION_UP){
+                float xx=e.getX()+handleDX,yy=e.getY()+handleDY;
+                long now=android.os.SystemClock.uptimeMillis();
+                if(action==MotionEvent.ACTION_UP||now-lastRangeRequest>35){lastRangeRequest=now;moveHandle(xx,yy);}
+            }
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL||e.getPointerCount()>1){
+                handleDrag=0;anchorPage=-1;selectionPositionChanged.run();invalidate();
+            }
+            return true;
+        }
         if(e.getActionMasked()==MotionEvent.ACTION_DOWN&&maxY()>0&&thumbHit(e.getX(),e.getY())){
             dragOffset=e.getY()-thumbY();
             drag=true;scroller.forceFinished(true);showScroll();
@@ -169,7 +195,8 @@ public final class StripView extends View {
                 if(now-lastRangeRequest>70){lastRangeRequest=now;extendSelection(e.getX(),e.getY());}
             }
             if(e.getActionMasked()==MotionEvent.ACTION_UP||e.getActionMasked()==MotionEvent.ACTION_CANCEL||e.getPointerCount()>1){
-                selectDrag=false;anchorPage=-1;MotionEvent cancel=MotionEvent.obtain(e);cancel.setAction(MotionEvent.ACTION_CANCEL);gesture.onTouchEvent(cancel);pinch.onTouchEvent(cancel);cancel.recycle();showScroll();
+                if(e.getActionMasked()==MotionEvent.ACTION_UP&&anchorPage>=0)extendSelection(e.getX(),e.getY());
+                selectDrag=false;anchorPage=-1;MotionEvent cancel=MotionEvent.obtain(e);cancel.setAction(MotionEvent.ACTION_CANCEL);gesture.onTouchEvent(cancel);pinch.onTouchEvent(cancel);cancel.recycle();showScroll();selectionPositionChanged.run();
             }
             return true;
         }
@@ -210,10 +237,11 @@ public final class StripView extends View {
                 else if(tiles.size()<110)tiles.add(job);
             }
             if(selected!=null && selected.hit.page==i){
-                p.setColor(0x6675AFFF);
+                p.setColor(0x665599FF);
                 for(RectF box:selected.boxes)c.drawRect(left+box.left*scale,top+box.top*scale,left+box.right*scale,top+box.bottom*scale,p);
             }
         }
+        drawSelectionHandles(c);
         List<Job> next=new ArrayList<>();next.addAll(previews);next.addAll(tiles);latest.set(next);pump();
         if((scrollVisible||drag)&&maxY()>0){
             float py=thumbY(), half=(drag?36:30)*density, exposed=(drag?43:35)*density;
@@ -232,30 +260,93 @@ public final class StripView extends View {
             arrows.moveTo(cx-k,py+8*density);arrows.lineTo(cx,py+13*density);arrows.lineTo(cx+k,py+8*density);c.drawPath(arrows,p);p.setStyle(Paint.Style.FILL);
         }
     }
+    public void setSelectionPositionChanged(Runnable r){selectionPositionChanged=r;}
+    public boolean isSelecting(){return selectDrag||handleDrag!=0;}
+    private RectF screenBox(RectF b,int i){
+        float l=(float)(ox()+(docWidth-pw[i])*scale/2),t=(float)(oy()+tops[i]*scale);
+        return new RectF(l+b.left*scale,t+b.top*scale,l+b.right*scale,t+b.bottom*scale);
+    }
+    public void selectionBounds(Rect out){
+        out.setEmpty();
+        if(selected==null)return;
+        for(RectF b:selected.boxes){RectF q=screenBox(b,selected.hit.page);if(q.intersect(0,0,getWidth(),getHeight())){Rect r=new Rect();q.roundOut(r);out.union(r);}}
+    }
+    private PointF handlePoint(int end){
+        if(selected==null||selected.boxes.isEmpty())return null;
+        RectF b=screenBox(selected.boxes.get(end==1?0:selected.boxes.size()-1),selected.hit.page);
+        return new PointF(end==1?b.left:b.right,b.bottom);
+    }
+    private int hitHandle(float x,float y){
+        float best=28*density;int hit=0;
+        for(int i=1;i<=2;i++){PointF q=handlePoint(i);if(q==null)continue;float d=(float)Math.hypot(x-(q.x+(i==1?-7:7)*density),y-(q.y+9*density));if(d<best){best=d;hit=i;}}
+        return hit;
+    }
+    private void drawSelectionHandles(Canvas c){
+        if(selected==null)return;
+        p.setColor(0xff1a73e8);p.setStyle(Paint.Style.FILL);
+        for(int i=1;i<=2;i++){
+            PointF q=handlePoint(i);if(q==null||q.y<0||q.y>getHeight())continue;
+            float r=9*density, cx=q.x+(i==1?-r:r),cy=q.y+r;
+            Path path=new Path();path.moveTo(q.x,q.y);path.lineTo(cx,q.y);path.arcTo(cx-r,cy-r,cx+r,cy+r,-90,i==1?-270:270,false);path.close();c.drawPath(path,p);
+        }
+    }
+    private void moveHandle(float px,float py){
+        int i=anchorPage;if(i<0||selected==null)return;
+        int g=generation,request=++textRequest,w=pw[i],h=ph[i],fixed=fixedIndex,which=handleDrag;
+        float xx=Math.max(0,Math.min(w,pageX(i,px))),yy=Math.max(0,Math.min(h,pageY(i,py)));
+        worker.execute(()->{
+            if(g!=generation||request!=textRequest||renderer==null)return;
+            try(PdfPage page=renderer.openPage(i);PdfTextPage text=page.openTextPage()){
+                int index=FullText.charAt(page,text,xx,yy,w,h);if(index<0)return;
+                int a=which==1?Math.min(index,fixed):fixed,b=which==1?fixed:Math.max(index,fixed);
+                FullText.Selection value=FullText.range(page,text,new FullText.Hit(i,a,b-a+1),w,h);
+                post(()->{if(g==generation&&request==textRequest&&!released&&value!=null&&!value.boxes.isEmpty()){
+                    boolean changed=selected==null||selected.hit.start!=value.hit.start||selected.hit.count!=value.hit.count;
+                    selected=value;if(changed&&handleDrag!=0)performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE);
+                    invalidate();selectionListener.accept(value);
+                }});
+            }catch(Exception e){android.util.Log.w("GPdfFull","Handle move failed",e);}
+        });
+    }
+    public void selectAllText(){
+        if(!ready)return;
+        int i=selected==null?currentPage():selected.hit.page,g=generation,request=++textRequest,w=pw[i],h=ph[i];
+        worker.execute(()->{
+            if(g!=generation||request!=textRequest||renderer==null)return;
+            try(PdfPage page=renderer.openPage(i);PdfTextPage text=page.openTextPage()){
+                FullText.Selection value=FullText.range(page,text,new FullText.Hit(i,0,text.textPageCountChars()),w,h);
+                post(()->{if(g==generation&&request==textRequest&&!released&&value!=null){selected=value;invalidate();selectionListener.accept(value);}});
+            }catch(Exception e){android.util.Log.w("GPdfFull","Select all failed",e);}
+        });
+    }
     private void pump(){
         if(released||latest.get().isEmpty()||!pumping.compareAndSet(false,true))return;
         worker.execute(()->{
             try{
-                while(true){
+                while(!released){
                     List<Job> jobs=latest.getAndSet(Collections.emptyList());if(jobs.isEmpty())break;
-                    for(Job j:jobs){
+                    int budget=0;
+                    for(int ji=0;ji<jobs.size();ji++){
+                        Job j=jobs.get(ji);
                         if(j.g!=generation)break;if(!latest.get().isEmpty())break;
                         if(cache.get(j.key)!=null||renderer==null)continue;
+                        if(budget++>=6){latest.compareAndSet(Collections.emptyList(),new ArrayList<>(jobs.subList(ji,jobs.size())));break;}
                         try(PdfPage page=renderer.openPage(j.page)){
                             Bitmap b=Bitmap.createBitmap(j.w,j.h,Bitmap.Config.ARGB_8888);b.eraseColor(Color.WHITE);
                             page.renderPageBitmap(b,-j.left,-j.top,j.sw,j.sh,true,false,Color.WHITE,Color.WHITE);
                             if(j.g==generation){cache.put(j.key,b);postInvalidateOnAnimation();}
                         }catch(Exception|LinkageError e){android.util.Log.w("GPdfFull","Render tile failed",e);}
                     }
+                    break; // yield the worker to queued selection and document tasks
                 }
-            }finally{pumping.set(false);post(()->pump());}
+            }finally{pumping.set(false);post(()->{if(!released&&!latest.get().isEmpty())pump();});}
         });
     }
     private void closeDocument(){
         try{if(renderer!=null)renderer.close();}catch(Exception e){android.util.Log.w("GPdfFull","Close failed",e);}finally{renderer=null;if(cachedFile!=null){cachedFile.delete();cachedFile=null;}}
     }
     public void setSelectionListener(Consumer<FullText.Selection> listener){selectionListener=listener;}
-    public void clearSelection(){++textRequest;selected=null;invalidate();selectionListener.accept(null);}
+    public void clearSelection(){++textRequest;selected=null;selectDrag=false;handleDrag=0;anchorPage=-1;invalidate();selectionListener.accept(null);}
     public int currentPage(){return ready?first(Math.max(0,Math.min(docHeight,(getHeight()/2f-oy())/scale))):0;}
     private int pageAt(float px,float py){
         if(!ready)return -1;
@@ -274,7 +365,9 @@ public final class StripView extends View {
             catch(Exception e){android.util.Log.w("GPdfFull","Selection failed",e);}
             FullText.Selection value=result;
             post(()->{if(g!=generation||request!=textRequest||released)return;selected=value;
+                if(value!=null&&!value.text.trim().isEmpty())performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 if(value!=null&&selectDrag){anchorPage=i;anchorStart=value.hit.start;anchorEnd=anchorStart+value.hit.count;extendSelection(lastTouchX,lastTouchY);}
+                if(value==null)selectDrag=false;
                 invalidate();selectionListener.accept(value);});
         });
     }
